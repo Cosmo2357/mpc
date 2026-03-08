@@ -4,7 +4,7 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { mcpServer } from './server';
-import { isJSONRPCRequest, JSONRPCErrorCode } from './types';
+import { isJSONRPCRequest, JSONRPCErrorCode, MCPLifecyclePhase } from './types';
 
 // ============================================================================
 // POST handler - Process MCP requests
@@ -27,6 +27,21 @@ export async function POST(request: NextRequest) {
         },
         { status: 400 }
       );
+    }
+
+    // Auto-initialize if not yet initialized (HTTP is stateless)
+    const state = mcpServer.getState()
+    if (state.phase === MCPLifecyclePhase.Initializing && body.method !== 'initialize') {
+      mcpServer.processRequest({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2024-11-05',
+          clientInfo: { name: 'web-client', version: '1.0.0' },
+          capabilities: {},
+        },
+      })
     }
 
     // Process the request through MCP server

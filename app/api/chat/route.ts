@@ -113,10 +113,10 @@ async function callOpenAI(
 // Execute MCP Tool
 // ============================================================================
 
-async function executeTool(name: string, args: Record<string, unknown>): Promise<string> {
+function executeTool(name: string, args: Record<string, unknown>): string {
   const request = {
     jsonrpc: '2.0' as const,
-    id: 1,
+    id: Date.now(),
     method: 'tools/call' as const,
     params: {
       name,
@@ -124,21 +124,17 @@ async function executeTool(name: string, args: Record<string, unknown>): Promise
     },
   };
 
-  const baseUrl = process.env.NEXT_PUBLIC_APP_URL || 'http://localhost:3000';
-  const response = await fetch(new URL('/api/mcp', baseUrl).toString(), {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(request),
-  });
+  const data = mcpServer.processRequest(request);
 
-  const data = await response.json();
+  if (!data) return 'No result';
 
-  if (data.error) {
-    return `Error: ${data.error.message}`;
+  if ('error' in data) {
+    return `Error: ${(data as { error: { message: string } }).error.message}`;
   }
 
-  if (data.result?.content?.[0]?.text) {
-    return data.result.content[0].text;
+  const result = (data as { result?: { content?: Array<{ text?: string }> } }).result;
+  if (result?.content?.[0]?.text) {
+    return result.content[0].text;
   }
 
   return 'No result';
@@ -216,6 +212,27 @@ function generateSimpleResponse(messages: OpenAIMessage[], tools: MCPTool[]): {
       };
     }
   }
+
+  // Cosmo tool - check for keywords about the cat
+  const cosmoKeywords = ['cosmo', 'コズモ', 'こずも', '猫', 'ペット', '飼い主'];
+  if (cosmoKeywords.some(keyword => userInput.includes(keyword))) {
+    // Determine what info type to fetch
+    let infoType = 'basic';
+    if (userInput.includes('性格') || userInput.includes('特徴') || userInput.includes('personality')) {
+      infoType = 'personality';
+    } else if (userInput.includes('好き') || userInput.includes('すき') || userInput.includes('お気に入り') || userInput.includes('favorite')) {
+      infoType = 'favorite';
+    } else if (userInput.includes('全部') || userInput.includes('すべて') || userInput.includes('all') || userInput.includes('everything')) {
+      infoType = 'all';
+    }
+    return {
+      content: null,
+      toolCalls: [{
+        name: 'cosmo',
+        arguments: { info_type: infoType }
+      }]
+    };
+  }
   if (userInput.includes('引く') || userInput.includes('引き算') || userInput.includes('minus')) {
     const nums = userInput.match(/\d+/g);
     if (nums && nums.length >= 2) {
@@ -255,7 +272,7 @@ function generateSimpleResponse(messages: OpenAIMessage[], tools: MCPTool[]): {
 
   // Default response
   return {
-    content: `こんにちは！計算機ボットです。\n\n使える操作:\n- 足し算: 「10 + 5」「10足す5」など\n- 引き算: 「10 - 5」「10引く5」など\n- 掛け算: 「10 × 5」「10掛ける5」など\n- 割り算: 「10 ÷ 5」「10割る5」など\n\n数字と演算子を使って計算を依頼してください！`
+    content: `こんにちは！ヘルパー봇입니다。\n\n使えるツール:\n- 計算機: 「10 + 5」など計算\n- cosmo: 「コズモについて」「猫の情報」など\n\n何か聞いてください！`
   };
 }
 
@@ -310,7 +327,7 @@ export async function POST(request: NextRequest) {
       // Use real OpenAI API
       const systemMessage: OpenAIMessage = {
         role: 'system',
-        content: 'You are a helpful assistant with access to a calculator tool. When the user asks to calculate something, use the calculator tool to get the answer. Otherwise, respond naturally to the user\'s questions.'
+        content: 'You are a helpful assistant with access to tools.\n\nAvailable tools:\n1. calculator - Use this for any math calculations (add, subtract, multiply, divide)\n2. cosmo - Use this when user asks about Cosmo (a cat), pet information, or related topics. When user asks about Cosmo the cat, ALWAYS call this tool to get accurate information.\n\nWhen user asks about calculations, use the calculator tool. When user asks about Cosmo the cat or any cat-related questions, use the cosmo tool to get accurate information. Otherwise, respond naturally to the user\'s questions.'
       };
 
       const allMessages = [systemMessage, ...messages];
@@ -321,20 +338,22 @@ export async function POST(request: NextRequest) {
 
       // If no tool calls, return directly
       if (!choice.message.tool_calls || choice.finish_reason !== 'tool_calls') {
-        return NextResponse.json(aiResponse);
+        return NextResponse.json({ ...aiResponse, toolCalls: [] });
       }
 
       // Execute tool calls
       const toolResults: OpenAIMessage[] = [];
+      const executedToolCalls: Array<{ name: string; arguments: Record<string, unknown>; result: string }> = [];
       for (const toolCall of choice.message.tool_calls) {
         const args = JSON.parse(toolCall.function.arguments);
-        const result = await executeTool(toolCall.function.name, args);
+        const result = executeTool(toolCall.function.name, args);
         toolResults.push({
           role: 'tool',
           content: result,
           tool_call_id: toolCall.id,
           name: toolCall.function.name,
         });
+        executedToolCalls.push({ name: toolCall.function.name, arguments: args, result });
       }
 
       // Second call with tool results
@@ -346,7 +365,7 @@ export async function POST(request: NextRequest) {
       ];
       const finalResponse = await callOpenAI(messagesWithTools, []);
 
-      return NextResponse.json(finalResponse);
+      return NextResponse.json({ ...finalResponse, toolCalls: executedToolCalls });
     } else {
       // Use simple pattern matching
       const aiResponse = generateSimpleResponse(messages, mcpTools);
@@ -357,31 +376,29 @@ export async function POST(request: NextRequest) {
           model: _model || 'pattern-matcher',
           choices: [{
             index: 0,
-            message: {
-              role: 'assistant',
-              content: aiResponse.content,
-            },
+            message: { role: 'assistant', content: aiResponse.content },
             finish_reason: 'stop',
           }],
+          toolCalls: [],
         });
       }
 
       // Execute tool
-      const toolResult = await executeTool(
-        aiResponse.toolCalls[0].name,
-        aiResponse.toolCalls[0].arguments
-      );
+      const toolCall0 = aiResponse.toolCalls[0];
+      const toolResult = executeTool(toolCall0.name, toolCall0.arguments);
 
       return NextResponse.json({
         id: `chatcmpl-${Date.now()}`,
         model: _model || 'pattern-matcher',
         choices: [{
           index: 0,
-          message: {
-            role: 'assistant',
-            content: toolResult,
-          },
+          message: { role: 'assistant', content: toolResult },
           finish_reason: 'stop',
+        }],
+        toolCalls: [{
+          name: toolCall0.name,
+          arguments: toolCall0.arguments,
+          result: toolResult,
         }],
       });
     }

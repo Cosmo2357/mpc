@@ -106,11 +106,11 @@ const TOOLS: MCPTool[] = [calculatorTool, cosmoTool];
 
 function executeCalculator(args: Record<string, unknown>): MCPToolsCallResult {
   const operation = args.operation as string;
-  const a = args.a as number;
-  const b = args.b as number;
+  const a = Number(args.a);
+  const b = Number(args.b);
 
   // Validation
-  if (typeof a !== 'number' || typeof b !== 'number' || isNaN(a) || isNaN(b)) {
+  if (args.a === '' || args.b === '' || isNaN(a) || isNaN(b)) {
     return {
       content: [
         {
@@ -380,6 +380,9 @@ export const mcpServer = {
     const { id } = request;
     const method = request.method;
     const params = request.params ?? {};
+
+    console.log(`[MCP] Received request: ${method} with params:`, params);
+    console.log(`[MCP] Current phase: ${serverState.phase}`);
 
     // Validate id
     if (!isValidId(id)) {
